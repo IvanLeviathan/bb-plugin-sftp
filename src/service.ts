@@ -4,7 +4,7 @@ import { ListingSessions } from "./listing-sessions";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { LoadedConfig } from "./config";
 import { decodedContent, remotePathForLocal, localPathForRemote, normalizeRemotePath, remoteJoin } from "./config";
-import { hostJoin, hostRelative, type ProjectHost } from "./context";
+import { hostJoin, hostRelative, workspacePath, type ProjectHost } from "./context";
 import { getSnapshot, removeSnapshot, saveSnapshot } from "./metadata";
 import { openTransport, type RemoteStat, type RemoteTransport } from "./transport";
 import { filePreview, previewLimit, unavailablePreview, TEXT_PREVIEW_LIMIT, type FilePreview } from "./preview";
@@ -15,6 +15,7 @@ import { resolveDownloadDestination, type DownloadDestination } from "./download
 import { saveTextFile } from "./file-edit";
 import { browserRoot, remoteRelative } from "./browser-paths";
 import { recordTransfer } from "./transfer-report";
+import { createDirectoryEnsurer, emptyFolderLeaves } from "./sftp-directory";
 
 export const MAX_FILE_BYTES = 20 * 1024 * 1024;
 const MAX_LIST_ROWS = 1000;
@@ -84,7 +85,7 @@ async function ignoredMatcher(bb: BbPluginApi, loaded: LoadedConfig) {
 }
 
 async function readLocalFile(bb: BbPluginApi, loaded: LoadedConfig, path: string): Promise<{ content: Buffer; size: number; mtime: number }> {
-  const file = await bb.sdk.files.read({ hostId: loaded.hostId, path, signal: loaded.signal });
+  const file = await bb.sdk.files.read({ hostId: loaded.hostId, path, rootPath: loaded.projectRoot, signal: loaded.signal });
   if (file.sizeBytes > MAX_FILE_BYTES) throw new Error(`File exceeds ${MAX_FILE_BYTES} bytes: ${path}`);
   const content = file.contentEncoding === "base64" ? Buffer.from(file.content, "base64") : Buffer.from(file.content, "utf8");
   return { content, size: file.sizeBytes, mtime: Math.floor((file.modifiedAtMs ?? 0) / 1000) };
@@ -114,20 +115,20 @@ function projectRelative(loaded: LoadedConfig, localPath: string): string {
   return relative.replace(/\\/g, "/");
 }
 
-async function listLocalFiles(bb: BbPluginApi, loaded: LoadedConfig, root: string): Promise<Array<{ path: string; relativePath: string }>> {
+async function listLocalEntries(bb: BbPluginApi, loaded: LoadedConfig, root: string, includeDirectories = false) {
   const result = await bb.sdk.files.listPaths({
     hostId: loaded.hostId,
     path: root,
     includeFiles: true,
-    includeDirectories: false,
+    includeDirectories,
     includeHidden: true,
     limit: 10000,
     signal: loaded.signal,
   });
-  return result.paths
-    .filter((entry) => entry.kind === "file")
-    .map((entry) => ({ path: entry.path.startsWith("/") || /^[A-Za-z]:[\\/]/.test(entry.path) ? entry.path : hostJoin(root, entry.path), relativePath: entry.path.replace(/\\/g, "/") }))
-    .slice(0, MAX_LIST_ROWS);
+  return result.paths.slice(0, MAX_LIST_ROWS).map((entry) => {
+    const relativePath = entry.path.replace(/\\/g, "/");
+    return { path: workspacePath(root, relativePath), relativePath, kind: entry.kind };
+  });
 }
 
 async function collectRemote(transport: RemoteTransport, loaded: LoadedConfig, root: string, recursive: boolean): Promise<RemoteStat[]> {
@@ -332,17 +333,23 @@ async function transferFolder(
   targetRemote: string,
   direction: "upload" | "download",
   force = false,
-): Promise<{ results: Array<Record<string, unknown>>; truncated: boolean }> {
+): Promise<{ results: Array<Record<string, unknown>>; truncated: boolean; emptyFolders: number }> {
   const matcher = await ignoredMatcher(bb, loaded);
   const transport = await openTransport(loaded);
   try {
     const results: Array<Record<string, unknown>> = [];
     if (direction === "upload") {
-      const files = await listLocalFiles(bb, loaded, sourceLocal);
+      const { existence } = await bb.sdk.hosts.pathsExist({ hostId: loaded.hostId, paths: [sourceLocal], signal: loaded.signal });
+      if (!existence[sourceLocal]) throw new Error(`Локальная папка не найдена: ${sourceLocal}`);
+      const entries = await listLocalEntries(bb, loaded, sourceLocal, true);
+      const files = entries.filter((entry) => entry.kind === "file" && !matcher.ignores(entry.relativePath));
+      const folders = entries.filter((entry) => entry.kind === "directory" && !matcher.ignores(`${entry.relativePath}/`)).map((entry) => entry.relativePath);
+      const emptyFolders = emptyFolderLeaves(files.map((file) => file.relativePath), folders);
+      const ensureDirectory = createDirectoryEnsurer({ stat: (path) => transport.stat(path), mkdir: (path, mode) => transport.mkdir(path, mode) });
+      const options = uploadOptions(loaded);
+      for (const folder of emptyFolders) await ensureDirectory(remoteJoin(targetRemote, folder), options.dirPerm);
       const transferred = await mapLimit(files, transferConcurrency(loaded), async (entry) => {
-        if (matcher.ignores(entry.relativePath)) return null;
-        const relative = entry.relativePath.replace(/\\/g, "/");
-        const remote = remoteJoin(targetRemote, relative);
+        const remote = remoteJoin(targetRemote, entry.relativePath);
         const local = await readLocalFile(bb, loaded, entry.path);
         let resolution: "upload" | "download" | "cancel";
         try { resolution = await resolveUploadConflict(bb, loaded, transport, remote, undefined, force); }
@@ -351,20 +358,31 @@ async function transferFolder(
           throw error;
         }
         if (resolution !== "upload") return { status: "skipped", path: remote };
-        await transport.upload(remote, local.content, uploadOptions(loaded));
+        await transport.upload(remote, local.content, options);
         const updated = await transport.stat(remote);
         if (updated) await saveSnapshot(bb, loaded, remote, normalizedRemoteStat(loaded, updated));
         return { status: "uploaded", path: remote, size: local.size };
       });
-      results.push(...transferred.filter((result) => result !== null) as Array<Record<string, unknown>>);
-      return { results, truncated: files.length >= MAX_LIST_ROWS };
+      results.push(...transferred);
+      return { results, truncated: entries.length >= MAX_LIST_ROWS, emptyFolders: emptyFolders.length };
     }
-    const entries = await collectRemote(transport, loaded, targetRemote, true);
-    const files = entries.filter((entry) => !entry.isDirectory);
+    if (loaded.config.protocol === "local" && !(await transport.stat(targetRemote))?.isDirectory) {
+      throw new Error(`Папка на сервере не найдена: ${targetRemote}`);
+    }
+    const entries = (await collectRemote(transport, loaded, targetRemote, true)).map((entry) => {
+      const relative = remoteRelative(targetRemote, entry.path);
+      if (!relative) throw new Error(`Некорректный путь в папке на сервере: ${entry.path}`);
+      return { ...entry, relative };
+    });
+    const files = entries.filter((entry) => !entry.isDirectory && !matcher.ignores(entry.relative));
+    const folders = entries.filter((entry) => entry.isDirectory && !matcher.ignores(`${entry.relative}/`)).map((entry) => entry.relative);
+    const emptyFolders = emptyFolderLeaves(files.map((file) => file.relative), folders);
+    for (const folder of emptyFolders) {
+      const destination = await resolveDownloadDestination(bb, loaded, workspacePath(sourceLocal, folder));
+      await bb.sdk.files.mkdir({ hostId: destination.hostId, rootPath: destination.rootPath, path: destination.path, recursive: true });
+    }
     const transferred = await mapLimit(files, transferConcurrency(loaded), async (entry) => {
-      const relative = entry.path.slice(targetRemote === "." ? 0 : targetRemote.length + 1);
-      if (matcher.ignores(relative)) return null;
-      const local = sourceLocal ? hostJoin(sourceLocal, relative) : localPathForRemote(loaded, entry.path);
+      const local = workspacePath(sourceLocal, entry.relative);
       if (entry.size > MAX_FILE_BYTES) {
         return { status: "skipped", path: entry.path, reason: "file exceeds transfer size limit" };
       }
@@ -374,14 +392,14 @@ async function transferFolder(
       if (destination.inProject) await saveSnapshot(bb, loaded, entry.path, normalizedRemoteStat(loaded, entry));
       return { status: "downloaded", path: entry.path, localPath: destination.path, size: content.length, fileTarget: { kind: "host", hostId: destination.hostId, path: destination.path } };
     });
-    results.push(...transferred.filter((result) => result !== null) as Array<Record<string, unknown>>);
-    return { results, truncated: entries.length >= MAX_LIST_ROWS };
+    results.push(...transferred);
+    return { results, truncated: entries.length >= MAX_LIST_ROWS, emptyFolders: emptyFolders.length };
   } finally { transport.close(); }
 }
 
 export async function uploadFolder(bb: BbPluginApi, loaded: LoadedConfig, localPath: string, force = false) {
   const relative = projectRelative(loaded, localPath);
-  if (relative && (await ignoredMatcher(bb, loaded)).ignores(relative)) return { results: [], truncated: false };
+  if (relative && (await ignoredMatcher(bb, loaded)).ignores(`${relative}/`)) return { results: [], truncated: false, emptyFolders: 0 };
   return transferFolder(bb, loaded, localPath, remotePathForLocal(loaded, localPath), "upload", force);
 }
 
@@ -453,7 +471,7 @@ export async function syncProject(
   const root = localRoot ?? contextRoot;
   const remoteRoot = localRoot ? remotePathForLocal(loaded, localRoot) : normalizeRemotePath(loaded.config.remotePath);
   const matcher = await ignoredMatcher(bb, loaded);
-  const [localFiles, transport] = [await listLocalFiles(bb, loaded, root), await openTransport(loaded)];
+  const [localFiles, transport] = [await listLocalEntries(bb, loaded, root), await openTransport(loaded)];
   try {
     const remoteRows = await collectRemote(transport, loaded, remoteRoot, true);
     const remoteFiles = remoteRows.filter((row) => !row.isDirectory);

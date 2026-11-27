@@ -2,7 +2,7 @@
 
 A [BB](https://getbb.app/) plugin for browsing, editing, and syncing project files over SFTP, FTP, and FTPS. It also supports transfers to local directories and can reuse VS Code SFTP configuration.
 
-- Browse remote files in the BB sidebar, preview and edit text, and open an SSH terminal.
+- Browse local project files and remote files in two panes, preview and edit remote text, and open an SSH terminal.
 - Upload, download, and sync files from the sidebar, CLI, or agent tools. BB threads show transfer reports with conflicts, skipped files, and errors.
 - Use connection profiles, sync on save, and check for remote changes before overwriting files.
 
@@ -104,15 +104,19 @@ bb plugin run sftp mkdir <parent-path> <new-directory-name>
 
 ## Compatibility status
 
-Text previews have an Edit action and a CodeMirror editor with syntax highlighting, line numbers, undo, search, and Ctrl+S to save to the server. Closing a modified buffer asks before discarding changes. Before saving, the plugin checks the current remote SHA-256 against the version opened in the editor. Conflicts keep the draft and offer explicit overwrite or reload. Editing supports UTF-8 text up to 256 KiB, preserves BOM and CRLF, and does not update the existing local copy. RPC: `file_preview` returns `sha256`; `file_save` accepts `path`, `content`, `expectedSha256`, and optional `overwrite`.
+Local and server text previews have an Edit action and a CodeMirror editor with syntax highlighting, line numbers, undo, search, and Ctrl+S to save the open file. Editing supports UTF-8 text up to 256 KiB and preserves BOM and CRLF. The plugin checks SHA-256 against the version opened in the editor. Conflicts keep the draft and offer explicit overwrite or reload. Closing a modified buffer asks before discarding changes.
 
-Right-click files and folders (or use `⋮`) to open their actions. Right-click a folder or empty space for “Новый файл” / “Новый раздел”. Empty space uses the current highlighted folder; folder context menus create inside that folder. New files are empty. Existing names are rejected. Agents can call `sftp_create` / RPC `remote_create` with `parentPath`, `name`, and `kind: "file" | "directory"`.
+Click a local or remote file to preview it in SFTP Explorer. Local previews and edits work without an SFTP config. The `local_preview` and `file_preview` RPCs return `sha256` for editable text. The corresponding `local_save` and `file_save` RPCs take `path`, `content`, `expectedSha256`, and optional `overwrite`.
+
+Right-click a file or folder, or use its `⋮` button, to see available actions. In the local pane, upload and download map the selected path through the SFTP config's `context` and `remotePath`. Downloads from the server pane use the same mapping and ask for a local destination for items outside `remotePath`. Folder transfers include empty directories and follow the configured ignore rules.
+
+Use `+` in the local pane to create an item at the project root, or use a folder's context menu to create inside it. Local creation works without an SFTP config. In the server pane, use a folder's context menu to create inside it or right-click empty space to create in the highlighted folder. New files are empty. Existing names are rejected. Remote creation is also available through `sftp_create` and `remote_create` with `parentPath`, `name`, and `kind: "file" | "directory"`.
 
 The file/folder menu supports rename and move on the server. Move asks for an existing destination folder relative to the configured remote root (`.` for the root). Existing destinations and moves outside the configured root are rejected. Local files keep their paths. Agent tools `sftp_rename` / `sftp_move` and RPC methods `remote_rename` / `remote_move` expose the same operations; `targetPath` is the full new path including the filename. Sync baselines for affected paths are invalidated after relocation.
 
 Implemented configuration includes contexts and profile selection, `protocol` (`sftp`, `ftp`, `local`), host/port/user/password, `remotePath`, `privateKeyPath`, passphrase strings, SSH agent where available, algorithms, connect timeout, strict `known_hosts` verification, FTP/FTPS security options, file permissions, temporary-file uploads, `uploadOnSave`, `watcher.files`/`autoUpload`/`autoDelete` through BB's host-native watcher, ignore rules/files, remote explorer exclusions, time offset, upload conflict checking, and the `syncOption` flags.
 
-The BB sidebar includes a remote explorer with profile selection, directory navigation, upload/download/delete, `downloadOnOpen` confirmation/open behavior, and an SSH terminal action using `sshCustomParams`. SSH `hop` chains use nested SSH forwarding. `sshConfigPath` resolves `Host`, `HostName`, `User`, `Port`, `IdentityFile`, and `ProxyJump`; `Include` and `ProxyCommand` are not handled. `passphrase: true` and `interactiveAuth: true` use a private BB thread form; predefined `interactiveAuth` string arrays work without prompting. A prompt requires an active thread. FTP active mode (`passive: false`) is rejected explicitly. The remote explorer does not yet provide VS Code's multiple-select or ordering controls.
+The BB sidebar includes profile selection, directory navigation, transfer actions, `downloadOnOpen` behavior, and an SSH terminal using `sshCustomParams`. SSH `hop` chains use nested SSH forwarding. `sshConfigPath` resolves `Host`, `HostName`, `User`, `Port`, `IdentityFile`, and `ProxyJump`; `Include` and `ProxyCommand` are not handled. `passphrase: true` and `interactiveAuth: true` use a private BB thread form; predefined `interactiveAuth` string arrays work without prompting. A prompt requires an active thread. FTP active mode (`passive: false`) is rejected explicitly. The remote explorer does not yet provide VS Code's multiple-select or ordering controls.
 
 ## Develop and test
 

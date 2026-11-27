@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { importTs } from "./ts-import.mjs";
 const { resolveRemotePath } = await importTs(new URL("../src/remote-paths.ts", import.meta.url).href);
-import { explorerRemotePath } from "../src/explorer-paths.ts";
+import { explorerRemotePath, isMappedRemotePath } from "../src/explorer-paths.ts";
 
 const config={remotePath:"/home/bitrix/site",rootPath:"/"};
 
@@ -40,4 +40,12 @@ test("the local transport keeps Windows drive mappings without treating another 
   assert.equal(resolveRemotePath(local,"local\\init.php"),"C:/site/local/init.php");
   assert.equal(resolveRemotePath(local,"C:\\site\\local\\init.php"),"C:/site/local/init.php");
   assert.throws(()=>resolveRemotePath(local,"D:\\outside.txt"),/выходит/);
+});
+
+test("Explorer requests a destination only for items outside the project mapping", () => {
+  assert.equal(isMappedRemotePath("./", "./assets/logo.svg"), true);
+  assert.equal(isMappedRemotePath("/", "/etc/hosts"), true);
+  assert.equal(isMappedRemotePath("/www/site", "/www/site/assets"), true);
+  assert.equal(isMappedRemotePath("/www/site", "/www/site-backup/assets"), false);
+  assert.equal(isMappedRemotePath("./", "/etc/hosts"), false);
 });

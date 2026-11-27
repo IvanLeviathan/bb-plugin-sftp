@@ -1,4 +1,5 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import { posix, win32 } from "node:path";
 
 export interface Invocation {
   threadId?: string;
@@ -44,6 +45,23 @@ export function hostRelative(root: string, target: string): string | null {
   return b.slice(a.length).replace(/^\//, "");
 }
 
+/** Resolve a path sent by the workspace tree on the environment's platform. */
+export function workspacePath(root: string, relative: string): string {
+  const windows = /^[A-Za-z]:[\\/]/.test(root) || root.startsWith("\\\\");
+  if (/^[\\/]|[\\\0]|^[A-Za-z]:/.test(relative) || relative.split("/").includes("..") || (windows && relative.includes(":"))) {
+    throw new Error("Укажите путь внутри локального проекта.");
+  }
+  return (windows ? win32 : posix).resolve(root, relative);
+}
+
+export function workspaceEntryPath(root: string, parent: string, name: string): string {
+  if (!name.trim() || name === "." || name === ".." || /[\\/\0\r\n]/.test(name)) throw new Error("Укажите допустимое имя файла или папки.");
+  if ((/^[A-Za-z]:[\\/]/.test(root) || root.startsWith("\\\\")) && (/[<>:"|?*]|[. ]$/.test(name) || /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(name))) {
+    throw new Error("Windows не поддерживает это имя файла или папки.");
+  }
+  return workspacePath(root, parent ? `${parent}/${name}` : name);
+}
+
 export async function resolveProjectHost(
   bb: BbPluginApi,
   invocation: Invocation,
@@ -52,7 +70,7 @@ export async function resolveProjectHost(
   let environmentId: string | null = null;
   if (invocation.threadId) {
     const thread = await bb.sdk.threads.get({ threadId: invocation.threadId, signal });
-    environmentId = thread.environmentId;
+    if (!invocation.projectId || thread.projectId === invocation.projectId) environmentId = thread.environmentId;
   }
   if (!environmentId && invocation.projectId) {
     const environments = await bb.sdk.environments.list({

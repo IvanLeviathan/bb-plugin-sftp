@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { EditorState } from "@codemirror/state";
-import { saveTextFile } from "../src/file-edit.ts";
+import { saveLocalTextFile, saveTextFile } from "../src/file-edit.ts";
 import { filePreview } from "../src/preview.ts";
 
 const hash = bytes => createHash("sha256").update(bytes).digest("hex");
@@ -58,4 +58,32 @@ test("editor state preserves UTF8 BOM and CRLF on an unchanged round trip", () =
   const original = "\ufeff<?php\r\necho 'Привет';\r\n";
   const state = EditorState.create({ doc: original, extensions: [EditorState.lineSeparator.of("\r\n")] });
   assert.equal(state.sliceDoc(), original);
+});
+
+test("local saves use the project host's scoped compare-and-swap and preserve UTF-8 bytes", async () => {
+  const host = { hostId: "workspace-host", rootPath: "F:\\site" };
+  const path = "F:\\site\\index.php";
+  const original = Buffer.from("<?php\r\n");
+  const updated = "\ufeff<?php\r\necho 'Привет';\r\n";
+  const bytes = Buffer.from(updated);
+  const calls = [];
+  const bb = { sdk: { files: { write: async (input) => {
+    calls.push(input);
+    return { outcome: "written", sizeBytes: bytes.length, sha256: hash(bytes) };
+  } } } };
+
+  assert.deepEqual(await saveLocalTextFile(bb, host, path, updated, options(original)), { status: "saved", path, size: bytes.length, sha256: hash(bytes) });
+  assert.deepEqual(calls[0], { ...host, path, expectedSha256: hash(original), content: bytes.toString("base64"), contentEncoding: "base64", createParents: false });
+  await saveLocalTextFile(bb, host, path, updated, { ...options(original), overwrite: true });
+  assert.equal(Object.hasOwn(calls[1], "expectedSha256"), false);
+});
+
+test("a local compare-and-swap conflict remains distinct and the size limit uses bytes", async () => {
+  let calls = 0;
+  const bb = { sdk: { files: { write: async () => { calls++; return { outcome: "conflict", currentSha256: null }; } } } };
+  const host = { hostId: "workspace-host", rootPath: "/site" };
+  const settings = options(Buffer.from("original"));
+  await assert.rejects(saveLocalTextFile(bb, host, "/site/file.txt", "draft", settings), /editor_local_changed/);
+  await assert.rejects(saveLocalTextFile(bb, host, "/site/file.txt", "я".repeat(settings.maxBytes), settings), /Лимит/);
+  assert.equal(calls, 1);
 });

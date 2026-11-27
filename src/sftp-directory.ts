@@ -1,5 +1,19 @@
 import { posix } from "node:path";
 
+/** Files create their own parents. Only directory leaves without files need an explicit mkdir. */
+export function emptyFolderLeaves(files: string[], directories: string[]): string[] {
+  const leaves = new Set([".", ...directories]);
+  for (const path of [...files, ...directories]) {
+    let parent = posix.dirname(path);
+    while (parent !== ".") {
+      leaves.delete(parent);
+      parent = posix.dirname(parent);
+    }
+    leaves.delete(".");
+  }
+  return [...leaves];
+}
+
 type DirectoryOperations = {
   stat(path: string): Promise<{ isDirectory: boolean } | null>;
   mkdir(path: string, mode?: number): Promise<void>;

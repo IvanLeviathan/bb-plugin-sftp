@@ -29,14 +29,14 @@ export function unavailablePreview(path: string, size: number, message: string):
   return { path, size, content: "", kind: "unsupported", message };
 }
 
-export function filePreview(path: string, bytes: Buffer): FilePreview {
+export function filePreview(path: string, bytes: Buffer, openingHint = "Скачайте файл для открытия."): FilePreview {
   const extension = path.split(".").pop()!.toLowerCase();
   const media = Object.hasOwn(mediaTypes, extension) ? mediaTypes[extension] : undefined;
   const limit = previewLimit(path);
-  if (bytes.length > limit) return unavailablePreview(path, bytes.length, `Файл превышает лимит просмотра (${limit / 1024 / 1024} МБ). Скачайте его для открытия.`);
+  if (bytes.length > limit) return unavailablePreview(path, bytes.length, `Файл превышает лимит просмотра (${limit / 1024 / 1024} МБ). ${openingHint}`);
   if (media) return { path, size: bytes.length, kind: media[0], content: "", dataUrl: `data:${media[1]};base64,${bytes.toString("base64")}` };
-  if (bytes.includes(0) || /^(pdf|zip|rar|7z|gz|bz2|xz|tar|exe|dll|woff2?|ttf|otf|docx?|xlsx?|pptx?|psd|tiff?|heic)$/.test(extension)) return unavailablePreview(path, bytes.length, "Для этого формата просмотр недоступен. Скачайте файл для открытия.");
+  if (bytes.includes(0) || /^(pdf|zip|rar|7z|gz|bz2|xz|tar|exe|dll|woff2?|ttf|otf|docx?|xlsx?|pptx?|psd|tiff?|heic)$/.test(extension)) return unavailablePreview(path, bytes.length, `Для этого формата просмотр недоступен. ${openingHint}`);
   try { new TextDecoder("utf-8", { fatal: true }).decode(bytes); }
-  catch { return unavailablePreview(path, bytes.length, "Файл использует кодировку, отличную от UTF-8. Скачайте его для открытия."); }
+  catch { return unavailablePreview(path, bytes.length, `Файл использует кодировку, отличную от UTF-8. ${openingHint}`); }
   return { path, size: bytes.length, kind: "text", content: bytes.toString("utf8") };
 }

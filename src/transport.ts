@@ -425,7 +425,11 @@ class FtpTransport implements RemoteTransport {
     }
     recordTransfer({ kind: "upload", path, size: content.length });
   }
-  async mkdir(path: string): Promise<void> { await this.client.ensureDir(path); }
+  async mkdir(path: string): Promise<void> {
+    const currentDirectory = await this.client.pwd();
+    try { await this.client.ensureDir(path); }
+    finally { if (!this.client.closed) await this.client.cd(currentDirectory); }
+  }
   async remove(path: string): Promise<void> { await this.client.remove(path); }
   async rmdir(path: string): Promise<void> { await this.client.removeDir(path); }
   async rename(source: string, target: string): Promise<void> { await this.client.rename(source, target); }
@@ -450,12 +454,16 @@ class LocalTransport implements RemoteTransport {
       .map((entry) => ({ path: joinRemote(path, entry.name), size: 0, mtime: 0, isDirectory: entry.kind === "directory" }));
   }
   async stat(path: string): Promise<RemoteStat | null> {
+    const { bb, hostId, signal } = this.loaded;
     try {
-      const file = await this.sdk().read({ hostId: this.loaded.hostId, path, signal: this.loaded.signal });
+      const file = await this.sdk().read({ hostId, path, signal });
       return { path, size: file.sizeBytes, mtime: Math.floor((file.modifiedAtMs ?? 0) / 1000), isDirectory: false };
     } catch {
       try {
-        await this.sdk().listPaths({ hostId: this.loaded.hostId, path, includeFiles: false, includeDirectories: true, limit: 1, includeHidden: true, signal: this.loaded.signal });
+        // The BB path list is empty for both missing paths and empty directories.
+        const { existence } = await bb.sdk.hosts.pathsExist({ hostId, paths: [path], signal });
+        if (!existence[path]) return null;
+        await this.sdk().listPaths({ hostId, path, includeFiles: false, includeDirectories: true, limit: 1, includeHidden: true, signal });
         return { path, size: 0, mtime: 0, isDirectory: true };
       } catch { return null; }
     }

@@ -30,6 +30,15 @@ export interface LoadedConfig {
   threadId?: string;
 }
 
+export class SftpConfigMissingError extends Error {
+  readonly relativePath: string;
+
+  constructor(configPath: string, relativePath: string) {
+    super(`SFTP config not found. Create ${configPath}; existing .vscode/sftp.json takes priority.`);
+    this.relativePath = relativePath;
+  }
+}
+
 const defaults: Record<string, any> = {
   protocol: "sftp",
   remotePath: "./",
@@ -110,24 +119,24 @@ export async function loadConfig(
   const vscodeStateDir = hostJoin(host.rootPath, ".vscode");
   let stateDir = vscodeStateDir;
   let configPath = vscodeConfigPath;
-  let raw: unknown;
+  let content: string;
   try {
-    raw = parseJsonc(await readProjectFile(bb, host, vscodeConfigPath), vscodeConfigPath);
+    content = await readProjectFile(bb, host, vscodeConfigPath);
   } catch (error) {
-    const hasVscode = await vscodeDirectoryExists(bb, host).catch(() => false);
-    if (hasVscode) {
-      throw new Error(`Found .vscode in the project, but could not read ${vscodeConfigPath}: ${String(error)}`);
-    }
-    stateDir = hostJoin(host.rootPath, ".bb");
-    configPath = hostJoin(stateDir, "sftp.json");
-    try {
-      raw = parseJsonc(await readProjectFile(bb, host, configPath), configPath);
-    } catch {
-      await bb.sdk.files.mkdir({ hostId: host.hostId, path: stateDir, rootPath: host.rootPath, recursive: true });
-      throw new Error(`SFTP config not found. Create ${configPath}; existing .vscode/sftp.json takes priority.`);
-    }
+    const bbStateDir = hostJoin(host.rootPath, ".bb");
+    const bbConfigPath = hostJoin(bbStateDir, "sftp.json");
+    const { existence } = await bb.sdk.hosts.pathsExist({
+      hostId: host.hostId, signal: host.signal, paths: [vscodeConfigPath, vscodeStateDir, bbConfigPath],
+    });
+    if (existence[vscodeConfigPath]) throw error;
+    if (existence[vscodeStateDir] && await vscodeDirectoryExists(bb, host)) throw new SftpConfigMissingError(vscodeConfigPath, ".vscode/sftp.json");
+    if (!existence[bbConfigPath]) throw new SftpConfigMissingError(bbConfigPath, ".bb/sftp.json");
+    stateDir = bbStateDir;
+    configPath = bbConfigPath;
+    content = await readProjectFile(bb, host, configPath);
   }
 
+  const raw = parseJsonc(content, configPath);
   const entries = (Array.isArray(raw) ? raw : [raw]).filter((entry): entry is Record<string, any> => !!entry && typeof entry === "object" && !Array.isArray(entry));
   if (!entries.length) throw new Error(`${configPath} must contain a config object or a non-empty array of configs.`);
   const selected = chooseContext(entries, host.rootPath, options.localPath);

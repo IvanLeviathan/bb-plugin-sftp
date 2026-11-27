@@ -30,6 +30,15 @@ test("binary and document previews provide a download fallback", () => {
   }
 });
 
+test("local files can use the shared preview with a local opening hint", () => {
+  const hint = "Откройте файл в подходящем приложении.";
+  const path = "F:\\project\\document.pdf";
+  const result = filePreview(path, Buffer.from("%PDF-1.7"), hint);
+  assert.equal(result.kind, "unsupported");
+  assert.ok(result.message.endsWith(hint));
+  assert.equal(filePreview("F:\\project\\.gitignore", Buffer.from("node_modules/\n"), hint).kind, "text");
+});
+
 test("media and text have separate size limits", () => {
   assert.equal(previewLimit("icon.jpg"), MEDIA_PREVIEW_LIMIT);
   assert.equal(previewLimit("index.php"), TEXT_PREVIEW_LIMIT);

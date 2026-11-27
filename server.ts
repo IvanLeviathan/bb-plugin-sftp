@@ -4,9 +4,11 @@ import ignoreFactory from "ignore";
 import picomatch from "picomatch";
 import { z } from "zod";
 import type { BbPluginApi, PluginAgentToolContext, PluginCliContext } from "@get-bb/plugin-sdk";
-import { loadConfig, remotePathForLocal } from "./src/config";
-import { resolveProjectHost, hostJoin, hostRelative } from "./src/context";
-import { watchContract, watchSignals } from "./src/watch-contract";
+import { loadConfig, remotePathForLocal, SftpConfigMissingError } from "./src/config";
+import { resolveProjectHost, hostJoin, hostRelative, workspacePath, workspaceEntryPath } from "./src/context";
+import { hostContract, watchSignals, workspaceEntry } from "./src/host-contract";
+import { filePreview, TEXT_PREVIEW_LIMIT } from "./src/preview";
+import { saveLocalTextFile } from "./src/file-edit";
 import { buildSshTerminalArgv } from "./src/ssh-terminal";
 import { transferPresentation, reportAgentTransfer, withTransferReport, setReportRemotePath } from "./src/transfer-report";
 import { reportPublisher, rpcReportPublisher, readTransferReport, automaticTransferReport, notifyReportChange } from "./src/report-store";
@@ -39,6 +41,10 @@ const rpcContext = {
   projectId: z.string().optional(),
   profile: optionalProfile,
 };
+const entryKind = z.enum(["file", "directory"]);
+const previewResult = z.object({ path: z.string(), content: z.string(), size: z.number(), kind: z.enum(["text", "image", "audio", "video", "unsupported"]), dataUrl: z.string().optional(), message: z.string().optional(), sha256: z.string().optional() });
+const editorInput = { ...rpcContext, content: z.string().max(TEXT_PREVIEW_LIMIT), expectedSha256: z.string().regex(/^[a-f0-9]{64}$/), overwrite: z.boolean().default(false) };
+const editorResult = z.object({ status: z.string(), path: z.string(), size: z.number(), sha256: z.string(), warning: z.string().optional() });
 export const rpcContract = defineRpcContract({
   transfer_report_automatic: { input: z.object({ threadId: z.string().min(1), turnId: z.string().min(1) }), output: z.object({ messageId: z.string().nullable(), summary: z.unknown().nullable() }) },
   transfer_report_get: { input: z.object({ id: z.string().uuid(), threadId: z.string().min(1) }), output: z.object({ summary: z.unknown(), createdAt: z.number() }) },
@@ -47,12 +53,21 @@ export const rpcContract = defineRpcContract({
   ui_state_set: { input: z.object({ projectId: z.string().nullable(), profile: z.string().nullable(), path: z.string(), browserRoot: z.string().nullable().optional() }), output: z.object({ saved: z.boolean() }) },
   profiles_list: { input: z.object(rpcContext), output: z.record(z.string(), z.unknown()) },
   config_get: { input: z.object(rpcContext), output: z.record(z.string(), z.unknown()) },
+  explorer_config: { input: z.object(rpcContext), output: z.discriminatedUnion("status", [
+    z.object({ status: z.literal("missing"), configPath: z.string() }),
+    z.object({ status: z.literal("configured"), active: z.string(), profiles: z.array(z.string()), remotePath: z.string(), rootPath: z.string().optional(), downloadOnOpen: z.union([z.boolean(), z.literal("confirm")]) }),
+  ]) },
+  local_list: { input: z.object({ ...rpcContext, path: z.string().default("") }), output: z.object({ hostId: z.string(), entries: z.array(workspaceEntry) }) },
+  local_preview: { input: z.object({ ...rpcContext, path: z.string().min(1) }), output: previewResult },
+  local_save: { input: z.object({ ...editorInput, path: z.string().min(1) }), output: editorResult },
+  local_create: { input: z.object({ ...rpcContext, parentPath: z.string().default(""), name: z.string().min(1), kind: entryKind }), output: z.object({ path: z.string() }) },
+  local_transfer: { input: z.object({ ...rpcContext, path: z.string().min(1), kind: entryKind, direction: z.enum(["upload", "download"]), resolution: z.literal("overwrite").optional() }), output: z.record(z.string(), z.unknown()) },
   remote_list: { input: z.object({ ...rpcContext, path: z.string().optional(), recursive: z.boolean().optional() }), output: z.record(z.string(), z.unknown()) },
   file_upload: { input: z.object({ ...rpcContext, path: z.string(), remotePath: z.string().optional(), resolution: z.enum(["overwrite", "download", "cancel"]).optional(), force: z.boolean().optional() }), output: z.record(z.string(), z.unknown()) },
   file_upload_content: { input: z.object({ ...rpcContext, path: z.string(), contentBase64: z.string(), remotePath: z.string().optional(), resolution: z.enum(["overwrite", "download", "cancel"]).optional(), force: z.boolean().optional() }), output: z.record(z.string(), z.unknown()) },
   file_download: { input: z.object({ ...rpcContext, path: z.string(), localPath: z.string().optional() }), output: z.record(z.string(), z.unknown()) },
-  file_preview: { input: z.object({ ...rpcContext, path: z.string() }), output: z.object({ path: z.string(), content: z.string(), size: z.number(), kind: z.enum(["text", "image", "audio", "video", "unsupported"]), dataUrl: z.string().optional(), message: z.string().optional(), sha256: z.string().optional() }) },
-  file_save: { input: z.object({ ...rpcContext, path: z.string(), content: z.string().max(262144), expectedSha256: z.string().regex(/^[a-f0-9]{64}$/), overwrite: z.boolean().default(false) }), output: z.object({ status: z.string(), path: z.string(), size: z.number(), sha256: z.string(), warning: z.string().optional() }) },
+  file_preview: { input: z.object({ ...rpcContext, path: z.string() }), output: previewResult },
+  file_save: { input: z.object({ ...editorInput, path: z.string() }), output: editorResult },
   folder_upload: { input: z.object({ ...rpcContext, path: z.string(), force: z.boolean().optional() }), output: z.record(z.string(), z.unknown()) },
   folder_download: { input: z.object({ ...rpcContext, path: z.string(), localPath: z.string().optional() }), output: z.record(z.string(), z.unknown()) },
   project_download: { input: z.object(rpcContext), output: z.record(z.string(), z.unknown()) },
@@ -189,7 +204,7 @@ async function startWatcher(bb: BbPluginApi, hostId: string, projectId: string, 
   if (!loaded.config.uploadOnSave && !((config.autoUpload || config.autoDelete) && hasWatcherGlob)) return { status: "disabled", reason: "No enabled uploadOnSave or watcher glob action." };
   const rootPath = watcherRoot(loaded);
   const watchId = createHash("sha256").update(`${hostId}\n${rootPath}\n${loaded.profile}`).digest("hex").slice(0, 32);
-  const client = bb.hosts.experimental_client({ contract: watchContract, experimental_signals: watchSignals });
+  const client = bb.hosts.experimental_client({ contract: hostContract, experimental_signals: watchSignals });
   const matcher = hasWatcherGlob ? picomatch(patterns.replace(/\\/g, "/"), { dot: true }) : () => false;
   watcherStates.set(watchId, { hostId, projectId, rootPath, loaded, matcher });
   try {
@@ -203,14 +218,14 @@ async function startWatcher(bb: BbPluginApi, hostId: string, projectId: string, 
 async function stopWatcher(bb: BbPluginApi, hostId: string, loaded: Awaited<ReturnType<typeof loadConfig>>) {
   const rootPath = watcherRoot(loaded);
   const watchId = createHash("sha256").update(`${hostId}\n${rootPath}\n${loaded.profile}`).digest("hex").slice(0, 32);
-  const client = bb.hosts.experimental_client({ contract: watchContract, experimental_signals: watchSignals });
+  const client = bb.hosts.experimental_client({ contract: hostContract, experimental_signals: watchSignals });
   const result = await client.call("stop", { watchId }, { hostId });
   watcherStates.delete(watchId);
   return result;
 }
 
 function attachWatcherSignals(bb: BbPluginApi) {
-  const client = bb.hosts.experimental_client({ contract: watchContract, experimental_signals: watchSignals });
+  const client = bb.hosts.experimental_client({ contract: hostContract, experimental_signals: watchSignals });
   client.experimental_onSignal("changed", async ({ hostId, payload }) => {
     const state = watcherStates.get(payload.watchId);
     if (!state || state.hostId !== hostId) return;
@@ -290,6 +305,66 @@ export default function (bb: BbPluginApi) {
     },
     profiles_list: async (input, ctx) => { const { loaded } = await rpcContextFor(bb, input, ctx.experimental_signal); return listProfiles(loaded); },
     config_get: async (input, ctx) => { const { loaded } = await rpcContextFor(bb, input, ctx.experimental_signal); return redactedConfig(loaded); },
+    explorer_config: async (input, ctx) => {
+      try {
+        const { loaded } = await rpcContextFor(bb, input, ctx.experimental_signal);
+        const { active, profiles } = listProfiles(loaded);
+        const { remotePath, rootPath, downloadOnOpen } = loaded.config;
+        return { status: "configured" as const, active, profiles, remotePath, ...(rootPath ? { rootPath } : {}), downloadOnOpen: downloadOnOpen === "confirm" ? "confirm" as const : downloadOnOpen === true };
+      } catch (error) {
+        if (error instanceof SftpConfigMissingError) return { status: "missing" as const, configPath: error.relativePath };
+        throw error;
+      }
+    },
+    local_list: async (input, ctx) => {
+      const signal = ctx.experimental_signal;
+      const { hostId, rootPath } = await resolveProjectHost(bb, { ...input, signal });
+      const client = bb.hosts.experimental_client({ contract: hostContract });
+      const entries = await client.call("listDirectory", { rootPath, path: input.path }, { hostId, signal });
+      return { hostId, entries };
+    },
+    local_preview: async (input, ctx) => {
+      const signal = ctx.experimental_signal;
+      const { hostId, rootPath } = await resolveProjectHost(bb, { ...input, signal });
+      const path = workspacePath(rootPath, input.path);
+      const file = await bb.sdk.files.read({ hostId, rootPath, path, signal });
+      const preview = filePreview(path, Buffer.from(file.content, file.contentEncoding), "Откройте файл в подходящем приложении.");
+      return preview.kind === "text" ? { ...preview, sha256: file.sha256 } : preview;
+    },
+    local_save: async (input, ctx) => {
+      const host = await resolveProjectHost(bb, { ...input, signal: ctx.experimental_signal });
+      const path = workspacePath(host.rootPath, input.path);
+      return saveLocalTextFile(bb, host, path, input.content, { expectedSha256: input.expectedSha256, overwrite: input.overwrite, maxBytes: TEXT_PREVIEW_LIMIT });
+    },
+    local_create: async (input, ctx) => {
+      const { hostId, rootPath } = await resolveProjectHost(bb, { ...input, signal: ctx.experimental_signal });
+      const path = workspaceEntryPath(rootPath, input.parentPath, input.name);
+      const collision = `Файл или папка «${input.name}» уже существует.`;
+      if (input.kind === "directory") {
+        try { await bb.sdk.files.mkdir({ hostId, rootPath, path, recursive: false }); }
+        catch (error) {
+          if (/EEXIST|path_exists/.test(String(error))) throw new Error(collision, { cause: error });
+          throw error;
+        }
+      } else {
+        const result = await bb.sdk.files.write({ hostId, rootPath, path, content: "", createParents: false, expectedSha256: null });
+        if (result.outcome !== "written") throw new Error(collision);
+      }
+      return { path };
+    },
+    local_transfer: async (input, ctx) => {
+      const host = await resolveProjectHost(bb, { ...input, signal: ctx.experimental_signal });
+      const path = workspacePath(host.rootPath, input.path);
+      if (!hostRelative(host.rootPath, path)) throw new Error("Выберите файл или папку внутри проекта.");
+      const loaded = await loadConfig(bb, host, { profile: input.profile, localPath: path });
+      return reportRpc(input, loaded.config.remotePath, loaded.projectRoot)(() => {
+        if (input.direction === "upload") {
+          return input.kind === "directory" ? uploadFolder(bb, loaded, path) : uploadFile(bb, loaded, path, { resolution: input.resolution });
+        }
+        const remotePath = remotePathForLocal(loaded, path);
+        return input.kind === "directory" ? downloadFolder(bb, loaded, remotePath, path) : downloadFile(bb, loaded, remotePath, path);
+      });
+    },
     remote_list: async (input, ctx) => { const { loaded } = await rpcContextFor(bb, input, ctx.experimental_signal); return listRemote(bb, loaded, input.path, input.recursive, input.manual ? "browser" : "project"); },
     file_upload: async (input, ctx) => {
       const { host, loaded } = await operationContext(bb, { ...input, signal: ctx.experimental_signal }, input.path);

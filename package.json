@@ -10,8 +10,9 @@
     "name": "SFTP Sync",
     "description": "Manage project files on SFTP and FTP servers from BB and its agents.",
     "branding": {
-      "icon": "Server",
+      "icon": "./icons/explorer.svg",
       "experimental_icons": {
+        "explorer": "./icons/explorer.svg",
         "upload": "./icons/upload.svg",
         "download": "./icons/download.svg",
         "sync": "./icons/sync.svg"
