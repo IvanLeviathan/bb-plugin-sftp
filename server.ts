@@ -79,6 +79,8 @@ export const rpcContract = defineRpcContract({
   watch_start: { input: z.object(rpcContext), output: z.record(z.string(), z.unknown()) },
   watch_stop: { input: z.object(rpcContext), output: z.record(z.string(), z.unknown()) },
   ssh_open: { input: z.object(rpcContext), output: z.record(z.string(), z.unknown()) },
+  ssh_available: { input: z.object({ threadId: z.string().min(1) }), output: z.boolean() },
+  ssh_open_thread: { input: z.object({ threadId: z.string().min(1) }), output: z.object({ terminalId: z.string() }) },
 });
 
 type Invocation = { threadId?: string; projectId?: string; profile?: string; signal?: AbortSignal; manual?: boolean };
@@ -94,7 +96,7 @@ function localPath(root: string, path: string): string {
   return /^[A-Za-z]:[\\/]/.test(path) || path.startsWith("/") || path.startsWith("\\") ? path : hostJoin(root, path);
 }
 
-async function openSshTerminal(bb: BbPluginApi, input: Invocation) {
+async function openSshTerminal(bb: BbPluginApi, input: Invocation, threadId?: string) {
   const host = await resolveProjectHost(bb, input);
   const loaded = await loadConfig(bb, host, { profile: input.profile });
   if (loaded.config.protocol !== "sftp") throw new Error("Open SSH terminal is only available for SFTP profiles.");
@@ -103,7 +105,7 @@ async function openSshTerminal(bb: BbPluginApi, input: Invocation) {
   const terminal = await bb.sdk.terminals.create({
     cols: 100,
     rows: 30,
-    scope: { kind: "environment", environmentId: host.environmentId },
+    scope: threadId ? { kind: "thread", threadId } : { kind: "environment", environmentId: host.environmentId },
     title: `SSH ${loaded.config.name ?? loaded.profile}`,
     start: { mode: "argv", argv },
   });
@@ -402,6 +404,20 @@ export default function (bb: BbPluginApi) {
       return stopWatcher(bb, host.hostId, loaded);
     },
     ssh_open: async (input, ctx) => openSshTerminal(bb, { ...input, signal: ctx.experimental_signal }),
+    ssh_available: async ({ threadId }, ctx) => {
+      const host = await resolveProjectHost(bb, { threadId, signal: ctx.experimental_signal });
+      try {
+        const { config } = await loadConfig(bb, host);
+        return config.protocol === "sftp";
+      } catch (error) {
+        if (error instanceof SftpConfigMissingError) return false;
+        throw error;
+      }
+    },
+    ssh_open_thread: async ({ threadId }, ctx) => {
+      const { terminalId } = await openSshTerminal(bb, { threadId, signal: ctx.experimental_signal }, threadId);
+      return { terminalId };
+    },
   }, { experimental_discoverable: true, experimental_description: "SFTP/FTP transfer and synchronization operations for BB projects." });
 
   bb.cli.register({

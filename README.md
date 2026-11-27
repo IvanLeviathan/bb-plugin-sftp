@@ -32,6 +32,8 @@ Open a thread with a ready BB project environment. If the project has a `.vscode
 
 The SSH key and a `known_hosts` entry for the server must be available on the BB project host. Keep configs containing credentials out of Git. Open **SFTP Sync** in the BB sidebar or list the remote project directory from the CLI.
 
+In a thread’s right panel, **New tab → Start SSH** opens a terminal with the default SFTP profile of that thread’s environment. The action appears when the environment has a valid SFTP configuration for that profile.
+
 ```sh
 bb plugin run sftp ls
 ```

@@ -9,6 +9,7 @@ import { CodeEditor } from "./src/code-editor";
 import { TransferReportCard, AutomaticTransferReport } from "./src/report-card";
 import type { TransferSummary } from "./src/transfer-report";
 import { explorerRemotePath, isMappedRemotePath } from "./src/explorer-paths";
+import { startSshAction } from "./src/ssh-action";
 import "./app.css";
 
 type Entry = TreeEntry & { size: number; mtime: number };
@@ -859,6 +860,7 @@ function RemoteExplorer() {
 }
 
 export default definePluginApp((app) => {
+  app.slots.experimental_tab(startSshAction);
   app.slots.messageDirective({ id: "sftp-report", component: TransferReportCard });
   app.slots.experimental_messageMetadata({ id: "sftp-transfer-summary", placement: "above", component: AutomaticTransferReport });
   app.experimental_icons.register({ name: "sftp-refresh", component: ({ className }) => <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><path d="M20 7v5h-5" /><path d="M20 12a8 8 0 1 0-2.35 5.65" /></svg> });
