@@ -1,0 +1,59 @@
+{
+  "name": "bb-plugin-sftp",
+  "version": "0.1.0",
+  "type": "module",
+  "engines": {
+    "bb": ">=0.49",
+    "bbPluginSdk": ">=0.6.132"
+  },
+  "bb": {
+    "name": "SFTP Sync",
+    "description": "Manage project files on SFTP and FTP servers from BB and its agents.",
+    "branding": {
+      "icon": "Server",
+      "experimental_icons": {
+        "upload": "./icons/upload.svg",
+        "download": "./icons/download.svg",
+        "sync": "./icons/sync.svg"
+      }
+    },
+    "app": "./app.tsx",
+    "server": "./server.ts",
+    "host": "./host.ts",
+    "skills": [
+      "skills"
+    ]
+  },
+  "dependencies": {
+    "@codemirror/lang-css": "6.3.1",
+    "@codemirror/lang-html": "6.4.12",
+    "@codemirror/lang-javascript": "6.2.5",
+    "@codemirror/lang-json": "6.0.2",
+    "@codemirror/lang-markdown": "6.5.2",
+    "@codemirror/lang-php": "6.0.2",
+    "@codemirror/lang-python": "6.2.1",
+    "@codemirror/lang-sql": "6.10.0",
+    "@codemirror/lang-xml": "6.1.0",
+    "@codemirror/lang-yaml": "6.1.3",
+    "@codemirror/language": "6.13.1",
+    "@codemirror/state": "6.7.6",
+    "@codemirror/view": "6.43.15",
+    "@get-bb/plugin-sdk": "0.6.132",
+    "@lezer/highlight": "1.2.5",
+    "basic-ftp": "^5.0.5",
+    "codemirror": "6.0.2",
+    "ignore": "^7.0.5",
+    "jsonc-parser": "^3.3.1",
+    "picomatch": "^4.0.7",
+    "ssh2": "^1.16.0",
+    "zod": "^4.6.5"
+  },
+  "devDependencies": {
+    "@iconify-json/vscode-icons": "1.2.99",
+    "@types/node": "^22.0.0",
+    "@types/picomatch": "^4.0.3",
+    "@types/react": "^19.3.0",
+    "@types/ssh2": "^1.15.5",
+    "typescript": "^5.7.0"
+  }
+}

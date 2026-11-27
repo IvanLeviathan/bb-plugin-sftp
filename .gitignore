@@ -1,0 +1,7 @@
+dist/
+node_modules/
+.npm-cache/
+/.bb/sftp.json
+/.bb/.sftp-metadata.json
+/.vscode/sftp.json
+/.vscode/.sftp-metadata.json
