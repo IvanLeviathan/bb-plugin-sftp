@@ -12,6 +12,27 @@ import { explorerRemotePath, isMappedRemotePath } from "./src/explorer-paths";
 import "./app.css";
 
 type Entry = TreeEntry & { size: number; mtime: number };
+type ProjectOption = { id: string; name: string };
+type ExplorerSelection = { projectId: string | null; profile: string | null; path: string; browserRoot: string | null; expandedPaths: string[] };
+type ExplorerVisit = {
+  selection: ExplorerSelection;
+  projects: ProjectOption[];
+  tree: {
+    scope: string;
+    entries: Record<string, Entry[]>;
+    remoteRoot: string;
+    profiles: string[];
+    activeProfile: string;
+    downloadOnOpen: boolean | "confirm";
+  } | null;
+};
+
+// BB unmounts the navigation panel when the user leaves it. Keep listings in memory for that visit.
+let lastExplorerVisit: ExplorerVisit | undefined;
+
+function remoteTreeScope(projectId?: string | null, threadId?: string | null, profile?: string | null) {
+  return JSON.stringify([projectId ?? null, threadId ?? null, profile ?? null]);
+}
 type PreviewTarget = { side: "local"; entry: TreeEntry } | { side: "remote"; entry: Entry };
 type PreviewScope = { projectId?: string; threadId?: string; profile?: string; manual?: boolean };
 type RemoteIssue = { kind: "missing"; configPath: string } | { kind: "failed"; message: string };
@@ -164,19 +185,25 @@ function RemoteExplorer() {
   const rpc = useRpc<typeof rpcContract>();
   const sdk = useSdk();
   const navigate = useBbNavigate();
-  const [projects, setProjects] = useState<Array<{ id: string; name: string }>>([]);
+  const [previousVisit] = useState(() => lastExplorerVisit);
+  const saved = previousVisit?.selection;
+  const savedScope = remoteTreeScope(saved?.projectId || routeProjectId, threadId, saved?.profile);
+  const savedTree = previousVisit?.tree?.scope === savedScope ? previousVisit.tree : null;
+  const loadedTreeScope = useRef(savedTree?.scope);
+  const lastRequestedScope = useRef(savedTree?.scope);
+  const [projects, setProjects] = useState<ProjectOption[]>(previousVisit?.projects ?? []);
   const uploadInput = useRef<HTMLInputElement>(null);
-  const [selectedProjectId, setSelectedProjectId] = useState("");
+  const [selectedProjectId, setSelectedProjectId] = useState(saved?.projectId ?? "");
   const [projectsLoading, setProjectsLoading] = useState(true);
-  const [uiStateReady, setUiStateReady] = useState(false);
-  const [profile, setProfile] = useState<string | undefined>();
-  const [activeProfile, setActiveProfile] = useState("");
-  const [profiles, setProfiles] = useState<string[]>([]);
-  const [currentPath, setCurrentPath] = useState("");
-  const [browserRootPath, setBrowserRootPath] = useState<string | null>(null);
-  const previousBrowserRoot = useRef<string | null>(null);
-  const [treeEntries, setTreeEntries] = useState<Record<string, Entry[]>>({});
-  const [expandedPaths, setExpandedPaths] = useState<string[]>([]);
+  const [uiStateReady, setUiStateReady] = useState(!!previousVisit);
+  const [profile, setProfile] = useState(saved?.profile ?? undefined);
+  const [activeProfile, setActiveProfile] = useState(savedTree?.activeProfile ?? "");
+  const [profiles, setProfiles] = useState<string[]>(savedTree?.profiles ?? []);
+  const [currentPath, setCurrentPath] = useState(saved?.path ?? "");
+  const [browserRootPath, setBrowserRootPath] = useState<string | null>(saved?.browserRoot ?? null);
+  const previousBrowserRoot = useRef<string | null>(saved?.browserRoot ?? null);
+  const [treeEntries, setTreeEntries] = useState<Record<string, Entry[]>>(savedTree?.entries ?? {});
+  const [expandedPaths, setExpandedPaths] = useState<string[]>(saved?.expandedPaths ?? []);
   const [searchText, setSearchText] = useState("");
   const [searchIndex, setSearchIndex] = useState(0);
   const searchInput = useRef<HTMLInputElement>(null);
@@ -206,22 +233,23 @@ function RemoteExplorer() {
   const [contextMenu, setContextMenu] = useState<ExplorerMenu | null>(null);
   const [creation, setCreation] = useState<{ side: "local" | "remote"; folder: TreeEntry | null; kind: "file" | "directory"; name: string } | null>(null);
   const [creationError, setCreationError] = useState("");
-  const [downloadOnOpen, setDownloadOnOpen] = useState<boolean | "confirm">(false);
+  const [downloadOnOpen, setDownloadOnOpen] = useState<boolean | "confirm">(savedTree?.downloadOnOpen ?? false);
   const [downloadedFile, setDownloadedFile] = useState<{ kind: "host"; hostId: string; path: string } | null>(null);
   const [downloadRequest, setDownloadRequest] = useState<{ entry: Entry; open: boolean; localPath: string } | null>(null);
   const [localRevision, setLocalRevision] = useState(0);
   const [localReveal, setLocalReveal] = useState<{ path: string } | null>(null);
   const refreshRequest = useRef(0);
-  const [projectRemoteRoot, setProjectRemoteRoot] = useState<string | null>(null);
+  const [projectRemoteRoot, setProjectRemoteRoot] = useState<string | null>(savedTree?.remoteRoot ?? null);
   const [transferStatus, setTransferStatus] = useState("");
   const [remoteIssue, setRemoteIssue] = useState<RemoteIssue | null>(null);
   const [remoteLoading, setRemoteLoading] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const effectiveProjectId = selectedProjectId || routeProjectId || undefined;
+  const treeScope = remoteTreeScope(effectiveProjectId, threadId, profile);
   const hasWorkspace = !!(effectiveProjectId || threadId);
   const remoteBusy = busy || remoteLoading;
-  const canTransfer = !!projectRemoteRoot && !remoteLoading;
+  const canTransfer = loadedTreeScope.current === treeScope && !!projectRemoteRoot && !remoteLoading;
   const workspaceScope = useMemo(() => ({
     ...(effectiveProjectId ? { projectId: effectiveProjectId } : {}),
     ...(threadId ? { threadId } : {}),
@@ -260,31 +288,40 @@ function RemoteExplorer() {
   }
 
   useEffect(() => {
+    if (previousVisit) return;
     let cancelled = false;
     void rpc.call("ui_state_get", {}).then((saved) => {
       if (cancelled) return;
-      const sameProject = !routeProjectId || routeProjectId === saved.projectId;
-      setSelectedProjectId(routeProjectId || saved.projectId || "");
-      if (sameProject) {
-        setProfile(saved.profile || undefined);
-        setCurrentPath(saved.path);
-        previousBrowserRoot.current = saved.browserRoot;
-        setBrowserRootPath(saved.browserRoot);
-      }
+      setSelectedProjectId(saved.projectId ?? "");
+      setProfile(saved.profile ?? undefined);
+      setCurrentPath(saved.path);
+      previousBrowserRoot.current = saved.browserRoot;
+      setBrowserRootPath(saved.browserRoot);
+      setExpandedPaths(saved.expandedPaths);
     }).catch((e) => { if (!cancelled) setError(String(e)); })
       .finally(() => { if (!cancelled) setUiStateReady(true); });
     return () => { cancelled = true; };
-  }, [rpc, routeProjectId]);
+  }, [rpc, previousVisit]);
+
+  const selection = useMemo<ExplorerSelection>(() => ({
+    projectId: effectiveProjectId ?? null,
+    profile: profile ?? null,
+    path: currentPath,
+    browserRoot: browserRootPath,
+    expandedPaths,
+  }), [effectiveProjectId, profile, currentPath, browserRootPath, expandedPaths]);
+
+  useLayoutEffect(() => {
+    if (!uiStateReady) return;
+    const tree = loadedTreeScope.current === treeScope && projectRemoteRoot
+      ? { scope: treeScope, entries: treeEntries, remoteRoot: projectRemoteRoot, profiles, activeProfile, downloadOnOpen }
+      : null;
+    lastExplorerVisit = { selection, tree, projects };
+  }, [uiStateReady, selection, projects, treeScope, projectRemoteRoot, treeEntries, profiles, activeProfile, downloadOnOpen]);
 
   useEffect(() => {
-    if (!uiStateReady || browserRootPath === null) return;
-    void rpc.call("ui_state_set", {
-      projectId: effectiveProjectId ?? null,
-      profile: profile ?? null,
-      path: currentPath,
-      browserRoot: browserRootPath,
-    }).catch((e) => setError(String(e)));
-  }, [rpc, uiStateReady, effectiveProjectId, profile, currentPath, browserRootPath]);
+    if (uiStateReady) void rpc.call("ui_state_set", selection).catch((e) => setError(String(e)));
+  }, [rpc, uiStateReady, selection]);
 
   useEffect(() => {
     let cancelled = false;
@@ -349,12 +386,27 @@ function RemoteExplorer() {
       setDownloadOnOpen(config.downloadOnOpen);
       previousBrowserRoot.current = root;
       setBrowserRootPath(root);
+      loadedTreeScope.current = treeScope;
       setProjectRemoteRoot(remoteRoot);
     } catch (e) { if (request === refreshRequest.current) { setProjectRemoteRoot(null); setRemoteIssue({ kind: "failed", message: String(e) }); } }
     finally { if (request === refreshRequest.current) setRemoteLoading(false); }
   }
 
-  useEffect(() => { if (uiStateReady) void refresh(); }, [uiStateReady, effectiveProjectId, threadId, profile]);
+  useEffect(() => {
+    if (!uiStateReady || lastRequestedScope.current === treeScope) return;
+    lastRequestedScope.current = treeScope;
+    void refresh();
+  }, [uiStateReady, treeScope]);
+
+  function resetRemoteSelection() {
+    ++refreshRequest.current;
+    previousBrowserRoot.current = null;
+    setBrowserRootPath(null);
+    setProjectRemoteRoot(null);
+    setCurrentPath("");
+    setTreeEntries({});
+    setExpandedPaths([]);
+  }
 
   function refreshAll() {
     setError("");
@@ -645,7 +697,7 @@ function RemoteExplorer() {
       const isExpanded = expandedPaths.includes(entryPath);
       const isLoading = loadingFolder === entryPath;
       return <Fragment key={entry.path}>
-        <FileTreeRow entry={entry} depth={depth} expanded={isExpanded} loading={isLoading} disabled={remoteBusy || !projectRemoteRoot} menuDisabled={remoteBusy || !projectRemoteRoot}
+        <FileTreeRow entry={entry} depth={depth} expanded={isExpanded} loading={isLoading} disabled={remoteBusy || !canTransfer} menuDisabled={remoteBusy || !canTransfer}
           rowRef={(node) => { if (node) treeRows.current.set(entry.relativePath, node); else treeRows.current.delete(entry.relativePath); }}
           className={`${isDirectory && entryPath === currentPath ? "is-current" : ""}${entry.relativePath === activeMatchPath ? " sftp-search-active" : ""}`}
           label={highlightedParts(entry.name, searchText).map((part, index) => part.match ? <mark key={index}>{part.text}</mark> : <Fragment key={index}>{part.text}</Fragment>)}
@@ -667,9 +719,19 @@ function RemoteExplorer() {
             value={effectiveProjectId ?? ""}
             disabled={projectsLoading || !uiStateReady || busy}
             options={[{ value: "", label: "Выбрать проект…" }, ...projects.map((project) => ({ value: project.id, label: project.name }))]}
-            onChange={(projectId) => { setSelectedProjectId(projectId); setProfile(undefined); setProfiles([]); setProjectRemoteRoot(null); setCurrentPath(""); setTreeEntries({}); setExpandedPaths([]); }}
+            onChange={(projectId) => {
+              if ((projectId || routeProjectId || "") === (effectiveProjectId ?? "")) return;
+              resetRemoteSelection();
+              setSelectedProjectId(projectId);
+              setProfile(undefined);
+              setProfiles([]);
+            }}
           />
-          {profiles.length > 1 && <BbSelect ariaLabel="Профиль" value={profile ?? activeProfile} disabled={remoteBusy} options={profiles.map((name) => ({ value: name, label: name }))} onChange={(name) => { setProfile(name); setProjectRemoteRoot(null); setCurrentPath(""); setTreeEntries({}); setExpandedPaths([]); }} />}
+          {profiles.length > 1 && <BbSelect ariaLabel="Профиль" value={profile ?? activeProfile} disabled={remoteBusy} options={profiles.map((name) => ({ value: name, label: name }))} onChange={(name) => {
+            if (name === (profile ?? activeProfile)) return;
+            resetRemoteSelection();
+            setProfile(name);
+          }} />}
         </div>
         <div className="sftp-toolbar-actions">
           <button className="sftp-toolbar-button" type="button" title="Загрузить файл на сервер" aria-label="Загрузить файл на сервер" disabled={busy || !canTransfer} onClick={() => uploadInput.current?.click()}><BBIcon name="sftp-upload" aria-hidden="true" /></button>
@@ -704,7 +766,7 @@ function RemoteExplorer() {
       </section>
       <section className="sftp-pane" aria-labelledby="sftp-remote-title">
         <div className="sftp-pane-header"><h2 id="sftp-remote-title" className="sftp-pane-title"><BBIcon name="sftp/explorer" className="sftp-pane-icon" aria-hidden="true" />Файлы на сервере</h2></div>
-        {projectRemoteRoot && <div className="sftp-search">
+        {loadedTreeScope.current === treeScope && projectRemoteRoot && <div className="sftp-search">
           <BBIcon name="Search" aria-hidden="true" />
           <input ref={searchInput} aria-label="Найти файл или папку на сервере" placeholder="Найти на сервере…" value={searchText} onChange={(event) => { setSearchText(event.currentTarget.value); setSearchIndex(0); }} onKeyDown={(event) => {
             if (event.key === "Enter") { event.preventDefault(); stepSearch(event.shiftKey ? -1 : 1); }
@@ -719,7 +781,7 @@ function RemoteExplorer() {
           if (event.target !== event.currentTarget || event.ctrlKey || event.altKey || event.metaKey || event.nativeEvent.isComposing) return;
           if (event.key.length === 1) { event.preventDefault(); setSearchText((previous) => previous + event.key); setSearchIndex(0); searchInput.current?.focus(); }
         }} onContextMenu={(event) => {
-          if (remoteBusy || !projectRemoteRoot) return;
+          if (remoteBusy || !canTransfer) return;
           event.preventDefault(); setContextMenu({ x: event.clientX, y: event.clientY, trigger: null, side: "remote", entry: null });
         }}>
           {remoteLoading && <li className="sftp-tree-message" role="status">Загружаю файлы сервера…</li>}
@@ -728,7 +790,7 @@ function RemoteExplorer() {
           {remoteIssue?.kind === "missing" && <li className="sftp-tree-message" role="status">Подключение к серверу не настроено. Добавьте <code>{remoteIssue.configPath}</code> в проект.</li>}
           {remoteIssue?.kind === "failed" && <li className="sftp-tree-message" role="alert">{remoteIssue.message}</li>}
           {!remoteBusy && projectRemoteRoot && !treeEntries[""]?.length && <li className="sftp-tree-message">Папка пуста</li>}
-          {renderRows()}
+          {loadedTreeScope.current === treeScope && renderRows()}
         </ul>
       </section>
     </div>

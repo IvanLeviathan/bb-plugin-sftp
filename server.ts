@@ -49,8 +49,8 @@ export const rpcContract = defineRpcContract({
   transfer_report_automatic: { input: z.object({ threadId: z.string().min(1), turnId: z.string().min(1) }), output: z.object({ messageId: z.string().nullable(), summary: z.unknown().nullable() }) },
   transfer_report_get: { input: z.object({ id: z.string().uuid(), threadId: z.string().min(1) }), output: z.object({ summary: z.unknown(), createdAt: z.number() }) },
   methods_list: { input: z.object({}).nullable().transform(() => ({})), output: z.array(z.object({ method: z.string(), description: z.string(), rpcMethod: z.string(), agentTool: z.string().nullable(), cliCommand: z.string().nullable(), cli: z.string().nullable(), usage: z.string() })) },
-  ui_state_get: { input: z.object({}).nullable().transform(() => ({})), output: z.object({ projectId: z.string().nullable(), profile: z.string().nullable(), path: z.string(), browserRoot: z.string().nullable() }) },
-  ui_state_set: { input: z.object({ projectId: z.string().nullable(), profile: z.string().nullable(), path: z.string(), browserRoot: z.string().nullable().optional() }), output: z.object({ saved: z.boolean() }) },
+  ui_state_get: { input: z.object({}).nullable().transform(() => ({})), output: z.object({ projectId: z.string().nullable(), profile: z.string().nullable(), path: z.string(), browserRoot: z.string().nullable(), expandedPaths: z.array(z.string()) }) },
+  ui_state_set: { input: z.object({ projectId: z.string().nullable(), profile: z.string().nullable(), path: z.string(), browserRoot: z.string().nullable().optional(), expandedPaths: z.array(z.string()).optional() }), output: z.object({ saved: z.boolean() }) },
   profiles_list: { input: z.object(rpcContext), output: z.record(z.string(), z.unknown()) },
   config_get: { input: z.object(rpcContext), output: z.record(z.string(), z.unknown()) },
   explorer_config: { input: z.object(rpcContext), output: z.discriminatedUnion("status", [
@@ -296,8 +296,8 @@ export default function (bb: BbPluginApi) {
     transfer_report_get: async input => readTransferReport(bb, input.id, input.threadId),
     methods_list: async () => getCapabilities(),
     ui_state_get: async () => {
-      const saved = await bb.storage.kv.get<{ projectId?: string | null; profile?: string | null; path?: string; browserRoot?: string | null }>("sftp-explorer-state");
-      return { projectId: saved?.projectId ?? null, profile: saved?.profile ?? null, path: saved?.path ?? "", browserRoot: saved?.browserRoot ?? null };
+      const saved = await bb.storage.kv.get<{ projectId?: string | null; profile?: string | null; path?: string; browserRoot?: string | null; expandedPaths?: string[] }>("sftp-explorer-state");
+      return { projectId: saved?.projectId ?? null, profile: saved?.profile ?? null, path: saved?.path ?? "", browserRoot: saved?.browserRoot ?? null, expandedPaths: saved?.expandedPaths ?? [] };
     },
     ui_state_set: async (input) => {
       await bb.storage.kv.set("sftp-explorer-state", input);
