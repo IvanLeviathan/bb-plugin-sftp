@@ -1,6 +1,6 @@
 import { experimental_defineHostEntry } from "@get-bb/plugin-sdk/host";
 import { hostContract, watchSignals } from "./src/host-contract";
-import { listWorkspaceDirectory } from "./src/local-directory";
+import { listWorkspaceDirectory, readWorkspaceGitStatus } from "./src/local-directory";
 
 const subscriptions = new Map<string, { dispose(): Promise<void> }>();
 
@@ -9,6 +9,7 @@ export default experimental_defineHostEntry({
   experimental_signals: watchSignals,
   handlers: {
     listDirectory: ({ rootPath, path }, context) => listWorkspaceDirectory(rootPath, path, context.signal),
+    gitStatus: ({ rootPath }, context) => readWorkspaceGitStatus(rootPath, context.signal),
     async start({ watchId, rootPath, ignoredPaths }, context) {
       const previous = subscriptions.get(watchId);
       if (previous) await previous.dispose();

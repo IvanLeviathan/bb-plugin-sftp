@@ -577,6 +577,7 @@ export async function syncProject(
 export function redactedConfig(loaded: LoadedConfig): Record<string, unknown> {
   const config = { ...loaded.config };
   for (const secret of ["password", "passphrase"]) if (secret in config) config[secret] = "<redacted>";
+  delete config.uploadOnSave;
   delete config.profiles;
   return { projectRoot: loaded.projectRoot, configPath: loaded.configPath, stateDir: loaded.stateDir, profile: loaded.profile, config };
 }

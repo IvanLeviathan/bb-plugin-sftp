@@ -42,7 +42,6 @@ export class SftpConfigMissingError extends Error {
 const defaults: Record<string, any> = {
   protocol: "sftp",
   remotePath: "./",
-  uploadOnSave: false,
   useTempFile: false,
   openSsh: false,
   downloadOnOpen: false,

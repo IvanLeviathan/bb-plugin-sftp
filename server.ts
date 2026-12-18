@@ -6,7 +6,7 @@ import { z } from "zod";
 import type { BbPluginApi, PluginAgentToolContext, PluginCliContext } from "@get-bb/plugin-sdk";
 import { loadConfig, remotePathForLocal, SftpConfigMissingError } from "./src/config";
 import { resolveProjectHost, hostJoin, hostRelative, workspacePath, workspaceEntryPath } from "./src/context";
-import { hostContract, watchSignals, workspaceEntry } from "./src/host-contract";
+import { hostContract, watchSignals, workspaceEntry, gitStatusKind } from "./src/host-contract";
 import { filePreview, TEXT_PREVIEW_LIMIT } from "./src/preview";
 import { saveLocalTextFile } from "./src/file-edit";
 import { buildSshTerminalArgv } from "./src/ssh-terminal";
@@ -55,9 +55,10 @@ export const rpcContract = defineRpcContract({
   config_get: { input: z.object(rpcContext), output: z.record(z.string(), z.unknown()) },
   explorer_config: { input: z.object(rpcContext), output: z.discriminatedUnion("status", [
     z.object({ status: z.literal("missing"), configPath: z.string() }),
-    z.object({ status: z.literal("configured"), active: z.string(), profiles: z.array(z.string()), remotePath: z.string(), rootPath: z.string().optional(), downloadOnOpen: z.union([z.boolean(), z.literal("confirm")]) }),
+    z.object({ status: z.literal("configured"), active: z.string(), profiles: z.array(z.string()), remotePath: z.string(), rootPath: z.string().optional(), downloadOnOpen: z.union([z.boolean(), z.literal("confirm")]), ignore: z.array(z.string()).optional() }),
   ]) },
   local_list: { input: z.object({ ...rpcContext, path: z.string().default("") }), output: z.object({ hostId: z.string(), entries: z.array(workspaceEntry) }) },
+  local_git_status: { input: z.object(rpcContext), output: z.object({ statuses: z.record(z.string(), gitStatusKind) }) },
   local_preview: { input: z.object({ ...rpcContext, path: z.string().min(1) }), output: previewResult },
   local_save: { input: z.object({ ...editorInput, path: z.string().min(1) }), output: editorResult },
   local_create: { input: z.object({ ...rpcContext, parentPath: z.string().default(""), name: z.string().min(1), kind: entryKind }), output: z.object({ path: z.string() }) },
@@ -203,7 +204,7 @@ async function startWatcher(bb: BbPluginApi, hostId: string, projectId: string, 
   const patterns = config.files;
   if (patterns !== false && patterns != null && patterns !== "" && typeof patterns !== "string") throw new Error("watcher.files must be a glob string or false, matching VS Code SFTP.");
   const hasWatcherGlob = typeof patterns === "string" && patterns.length > 0;
-  if (!loaded.config.uploadOnSave && !((config.autoUpload || config.autoDelete) && hasWatcherGlob)) return { status: "disabled", reason: "No enabled uploadOnSave or watcher glob action." };
+  if (!((config.autoUpload || config.autoDelete) && hasWatcherGlob)) return { status: "disabled", reason: "No enabled watcher glob action (uploadOnSave is deprecated and ignored)." };
   const rootPath = watcherRoot(loaded);
   const watchId = createHash("sha256").update(`${hostId}\n${rootPath}\n${loaded.profile}`).digest("hex").slice(0, 32);
   const client = bb.hosts.experimental_client({ contract: hostContract, experimental_signals: watchSignals });
@@ -247,12 +248,11 @@ function attachWatcherSignals(bb: BbPluginApi) {
         }
         if (ignoreMatcher.ignores(relative)) continue;
         const matchesWatcher = matcher(relative);
-        const matchesSave = Boolean(loaded.config.uploadOnSave) && change.type !== "delete";
         if (change.type === "delete" && matchesWatcher && loaded.config.watcher?.autoDelete) {
           const remote = remotePathForLocal(loaded, local);
           const outcome = await deleteRemote(bb, loaded, remote);
           bb.log.info(`SFTP watcher deleted ${remote}: ${String(outcome.status)}`);
-        } else if (matchesSave || (change.type !== "delete" && matchesWatcher && loaded.config.watcher?.autoUpload)) {
+        } else if (change.type !== "delete" && matchesWatcher && loaded.config.watcher?.autoUpload) {
           const outcome = await uploadFile(bb, loaded, local);
           bb.log.info(`SFTP watcher upload ${local}: ${String(outcome.status)}`);
         }
@@ -280,7 +280,7 @@ export default function (bb: BbPluginApi) {
       for (const context of loaded.contexts) {
         const contextRoot = context ? hostJoin(host.rootPath, context) : host.rootPath;
         const selected = await loadConfig(bb, host, { localPath: contextRoot });
-        if (selected.config.uploadOnSave || selected.config.watcher?.autoUpload || selected.config.watcher?.autoDelete) {
+        if (selected.config.watcher?.autoUpload || selected.config.watcher?.autoDelete) {
           await startWatcher(bb, environment.hostId, thread.projectId, selected);
         }
       }
@@ -290,7 +290,7 @@ export default function (bb: BbPluginApi) {
   });
   registerAgentTools(bb);
   const agentTools = ["sftp_methods", "sftp_profiles", "sftp_list", "sftp_upload", "sftp_download", "sftp_upload_folder", "sftp_download_folder", "sftp_project_download", "sftp_sync", "sftp_delete", "sftp_rename", "sftp_create", "sftp_move", "sftp_watch_start", "sftp_watch_stop", "sftp_ssh_open"];
-  bb.agents.configure(() => ({ tools: agentTools, skills: ["sftp-sync"], instructions: "Prefer native sftp_* tools for transfers so BB shows SFTP operation rows. Every relative remote path in CLI/tools/RPC starts at remotePath, including create/list/preview/download/delete/move. rootPath sets Explorer/SSH browsing only. Absolute remote paths stay absolute. methods separates RPC method names from cli/usage fields; use the latter for CLI invocation. BB automatically renders one SFTP transfer summary card above the latest assistant message in the operation turn, including CLI/RPC operations, ownership changes and conflicts. You do not need to emit previewDirective; it is an optional fallback for explicitly placing a card. In RPC transfers include the current threadId so BB can associate the summary with this conversation. If a reportWarning is returned, show reportText. When native tools are unavailable, use bb plugin run sftp or discoverable SFTP RPC; their results include report and reportText. Use those confirmed facts in your chat response; shell/RPC output alone is not a user-facing report. Never claim ownership changed unless report confirms it. Manual Explorer actions do not need chat reports." }));
+  bb.agents.configure(() => ({ tools: agentTools, skills: ["sftp-sync"], instructions: "Prefer native sftp_* tools for transfers so BB shows SFTP operation rows. uploadOnSave is deprecated and ignored by the plugin: never treat it as permission to auto-upload files, and follow project rules that require asking before uploading or downloading. Every relative remote path in CLI/tools/RPC starts at remotePath, including create/list/preview/download/delete/move. rootPath sets Explorer/SSH browsing only. Absolute remote paths stay absolute. methods separates RPC method names from cli/usage fields; use the latter for CLI invocation. BB automatically renders one SFTP transfer summary card above the latest assistant message in the operation turn, including CLI/RPC operations, ownership changes and conflicts. You do not need to emit previewDirective; it is an optional fallback for explicitly placing a card. In RPC transfers include the current threadId so BB can associate the summary with this conversation. If a reportWarning is returned, show reportText. When native tools are unavailable, use bb plugin run sftp or discoverable SFTP RPC; their results include report and reportText. Use those confirmed facts in your chat response; shell/RPC output alone is not a user-facing report. Never claim ownership changed unless report confirms it. Manual Explorer actions do not need chat reports." }));
   bb.agents.contributeInstructions(() => "For SFTP CLI calls, use bb plugin run sftp <command>, not the short bb sftp alias: the latter aborts after output with UV_HANDLE_CLOSING on the tested Windows BB 0.49.0 / Node 25.8.0 installation. RPC is also available. After a CLI crash, inspect the remote state before repeating a write because it may already have succeeded. Do not mask nonzero exit codes.");
   const reportRpc = (context: Invocation, remotePath: string, localRoot: string) => (run: () => Promise<unknown>) => withTransferReport(run, rpcReportPublisher(bb, context), remotePath, localRoot);
   bb.rpc.register(rpcContract, {
@@ -311,8 +311,9 @@ export default function (bb: BbPluginApi) {
       try {
         const { loaded } = await rpcContextFor(bb, input, ctx.experimental_signal);
         const { active, profiles } = listProfiles(loaded);
-        const { remotePath, rootPath, downloadOnOpen } = loaded.config;
-        return { status: "configured" as const, active, profiles, remotePath, ...(rootPath ? { rootPath } : {}), downloadOnOpen: downloadOnOpen === "confirm" ? "confirm" as const : downloadOnOpen === true };
+        const { remotePath, rootPath, downloadOnOpen, ignore } = loaded.config;
+        const ignoreList = Array.isArray(ignore) ? ignore.map(String) : [];
+        return { status: "configured" as const, active, profiles, remotePath, ...(rootPath ? { rootPath } : {}), downloadOnOpen: downloadOnOpen === "confirm" ? "confirm" as const : downloadOnOpen === true, ignore: ignoreList };
       } catch (error) {
         if (error instanceof SftpConfigMissingError) return { status: "missing" as const, configPath: error.relativePath };
         throw error;
@@ -324,6 +325,12 @@ export default function (bb: BbPluginApi) {
       const client = bb.hosts.experimental_client({ contract: hostContract });
       const entries = await client.call("listDirectory", { rootPath, path: input.path }, { hostId, signal });
       return { hostId, entries };
+    },
+    local_git_status: async (input, ctx) => {
+      const signal = ctx.experimental_signal;
+      const { hostId, rootPath } = await resolveProjectHost(bb, { ...input, signal });
+      const client = bb.hosts.experimental_client({ contract: hostContract });
+      return client.call("gitStatus", { rootPath }, { hostId, signal });
     },
     local_preview: async (input, ctx) => {
       const signal = ctx.experimental_signal;
